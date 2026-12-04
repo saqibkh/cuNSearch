@@ -1,0 +1,80 @@
+name: CUDA tests (simulated H100)
+
+# Optional, non-required check. The hosted runners have no GPU, so this builds
+# cuNSearch and runs the brute-force comparison tests on a simulated NVIDIA
+# H100 (https://github.com/pantheongpu/pantheonsim). The simulator is
+# functional only (no timing) and complements real-GPU testing.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "src/**"
+      - "include/**"
+      - "Utils/**"
+      - "tests/**"
+      - "CMakeLists.txt"
+      - ".github/workflows/gpu-sim.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  cuda-sim:
+    name: CUDA 13.0, simulated H100
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+
+      - name: Set up the simulated GPU and CUDA toolkit
+        uses: pantheongpu/setup-pantheonsim@deff5781e8adfd83dec98dd5242dcbc96a564773 # v0.1.10
+        with:
+          gpu: nvidia/h100
+          cuda-toolkit: "13.0"
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build
+
+      # The simulator runs PTX only (90-virtual) and needs a shared CUDA runtime.
+      - name: Configure project
+        run: |
+          cmake -B build -S . -GNinja \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc \
+                -DCUDAToolkit_ROOT=/usr/local/cuda-13.0 \
+                -DCMAKE_CUDA_ARCHITECTURES=90-virtual \
+                -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared \
+                -DBUILD_DEMO=OFF
+
+      - name: Build project
+        run: cmake --build build -j3
+
+      - name: Run tests
+        run: |
+          set +e
+          vgpu run --counters ./build/tests/cuNSearchTests > out.log 2> err.log
+          rc=$?
+          set -e
+          cat out.log
+          echo "::group::vgpu stderr"
+          cat err.log
+          echo "::endgroup::"
+          if [ "$rc" -ne 0 ]; then echo "tests exited with $rc"; exit 1; fi
+          if grep -q '\[FAIL\]' out.log; then echo "a test reported FAIL"; exit 1; fi
+          if grep -q 'VirtualGPU error' out.log err.log; then echo "simulator error"; exit 1; fi
+          if grep -qiE 'no cuda-capable device|no device' out.log err.log; then echo "no device"; exit 1; fi
+          # Proof the kernels really ran on the simulated device.
+          for k in kComputeMinMax kComputeCellKeys kGatherParticles kInsertCells kSinglePointQuery kComputeCounts kNeighborhoodQueryWithCounts; do
+            grep -q "\[vgpu\]\[counters\] _Z[0-9]*$k" err.log out.log || { echo "kernel $k did not run"; exit 1; }
+          done
+          grep -qx '32 of 32 tests passed.' out.log
