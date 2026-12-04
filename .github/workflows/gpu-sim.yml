@@ -6,6 +6,8 @@ name: CUDA tests (simulated H100)
 # functional only (no timing) and complements real-GPU testing.
 
 on:
+  push:
+    branches: [verify-gpu-sim]
   workflow_dispatch:
   pull_request:
     paths:
